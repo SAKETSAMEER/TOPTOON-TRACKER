@@ -54,7 +54,11 @@ class Episode:
     url: str
     release: str
     precision: str
-    label: str
+    label: str = ""
+
+    def __post_init__(self) -> None:
+        if not self.label:
+            object.__setattr__(self, "label", f"Chapter {self.number}")
 
 
 @dataclass(frozen=True)
