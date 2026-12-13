@@ -28,7 +28,15 @@ USER_AGENT = (
     "ToptoonReleaseTracker/1.0"
 )
 SLUG = re.compile(r"[A-Za-z0-9_-]+\Z")
-CHAPTER = re.compile(r"(?:제\s*)?(\d+(?:\.\d+)?)\s*화(?:\s|$)")
+# Matches "21화", "제 21화", "Episode 21", "Ep. 21", optionally preceded by a season
+# marker such as "시즌2", "시즌 2 -", "Season 2,", "S2".
+CHAPTER = re.compile(
+    r"(?:(?:시즌|season|s)\s*(?P<season>\d+)\s*[,.:\-–·]?\s*)?"
+    r"(?:(?:제\s*)?(?P<ko>\d+(?:\.\d+)?)\s*화|(?:episode|ep\.?)\s*(?P<en>\d+(?:\.\d+)?))"
+    r"(?!\w)",
+    re.IGNORECASE,
+)
+SEASON_SIZE = 1000  # chapter key = season * 1000 + episode for seasoned series
 
 
 class TrackerError(Exception):
@@ -46,6 +54,7 @@ class Episode:
     url: str
     release: str
     precision: str
+    label: str
 
 
 @dataclass(frozen=True)
@@ -54,6 +63,7 @@ class Series:
     title: str
     thumbnail: str | None
     episodes: tuple[Episode, ...]
+    scheme: str = "plain"  # "plain" or "season"
 
 
 @dataclass(frozen=True)
@@ -226,7 +236,8 @@ def parse_series(html: str, slug: str, now: datetime | None = None) -> Series:
             if row.get("data-comic-id") == slug]
     if not title or not rows:
         raise TrackerError("No matching public episode list: page changed or requires login/age verification.")
-    episodes: dict[Decimal, Episode] = {}
+    parsed_rows = []
+    skipped = 0
     for row in rows:
         if {"disabled", "nonBtn", "eventFreeView"}.intersection(row.get("class", [])):
             continue
@@ -235,9 +246,25 @@ def parse_series(html: str, slug: str, now: datetime | None = None) -> Series:
             raise TrackerError("Episode title selector changed; refusing to advance state.")
         match = CHAPTER.match(label.get_text(" ", strip=True))
         if not match:
-            LOG.warning("%s: ignoring nonstandard chapter label (special/prologue/season).", slug)
+            skipped += 1
             continue
-        chapter = number(match[1])
+        season = int(match["season"]) if match["season"] else None
+        parsed_rows.append((row, season, number(match["ko"] or match["en"])))
+    if skipped:
+        LOG.warning("%s: ignored %d nonstandard chapter label(s) (special/prologue).", slug, skipped)
+
+    seasoned = any(season is not None for _, season, _ in parsed_rows)
+    episodes: dict[Decimal, Episode] = {}
+    for row, season, ep_number in parsed_rows:
+        if seasoned:
+            season = season or 1
+            if ep_number >= SEASON_SIZE:
+                raise TrackerError("Episode number too large for season numbering.")
+            chapter = Decimal(season * SEASON_SIZE) + ep_number
+            display = f"Season {season}, Episode {ep_number}"
+        else:
+            chapter = ep_number
+            display = f"Chapter {ep_number}"
         episode_id = row.get("data-episode-id", "")
         if not SLUG.fullmatch(episode_id):
             raise TrackerError("Invalid episode ID in page.")
@@ -252,13 +279,14 @@ def parse_series(html: str, slug: str, now: datetime | None = None) -> Series:
         
         episode = Episode(chapter, episode_id,
                           f"{BASE}/comic/ep_view/{quote(slug, safe='')}/{quote(episode_id, safe='')}",
-                          release, precision)
+                          release, precision, display)
         if chapter in episodes and episodes[chapter] != episode:
             raise TrackerError("Ambiguous duplicate chapter numbers; check season/special numbering.")
         episodes[chapter] = episode
     if not episodes:
         raise TrackerError("No released numeric chapters found; state remains unchanged.")
-    return Series(slug, title, thumbnail, tuple(episodes[n] for n in sorted(episodes)))
+    return Series(slug, title, thumbnail, tuple(episodes[n] for n in sorted(episodes)),
+                  "season" if seasoned else "plain")
 
 
 class ToptoonClient:
@@ -363,7 +391,7 @@ def make_payload(series: Series, episode: Episode) -> dict:
         "title": f"🚨 {series.title[:250]}", 
         "url": episode.url, 
         "color": 0xE50914,
-        "description": f"### Chapter {episode.number} is out!\n\n**[📖 Click here to read it on Toptoon]({episode.url})**\n\n**Release:** {release_date}",
+        "description": f"### {episode.label} is out!\n\n**[📖 Click here to read it on Toptoon]({episode.url})**\n\n**Release:** {release_date}",
         "footer": {
             "text": "Toptoon Tracker • Detection time", 
             "icon_url": "https://toptoon.com/favicon.ico"
@@ -444,13 +472,24 @@ def process_series(series: Series, state: dict, path: Path, webhook: str | None,
                    dry_run: bool = False) -> None:
     entry = state["series"].get(series.slug)
     latest = series.episodes[-1]
+
+    def record(episode: Episode) -> dict:
+        data = {"last_chapter": str(episode.number), "episode_id": episode.episode_id}
+        if series.scheme != "plain":
+            data["scheme"] = series.scheme
+        return data
+
+    if entry is not None and entry.get("scheme", "plain") != series.scheme:
+        LOG.warning("%s: numbering changed (%s -> %s); re-baselining without alerts.",
+                    series.slug, entry.get("scheme", "plain"), series.scheme)
+        entry = None
     if entry is None:
         if dry_run:
-            LOG.info("%s: would initialize baseline at chapter %s (no alert).", series.slug, latest.number)
+            LOG.info("%s: would initialize baseline at %s (no alert).", series.slug, latest.label)
             return
-        state["series"][series.slug] = {"last_chapter": str(latest.number), "episode_id": latest.episode_id}
+        state["series"][series.slug] = record(latest)
         save_state(path, state)
-        LOG.info("%s: baseline set to chapter %s (no historical alerts).", series.slug, latest.number)
+        LOG.info("%s: baseline set to %s (no historical alerts).", series.slug, latest.label)
         return
     previous = number(entry["last_chapter"])
     if latest.number < previous:
@@ -459,15 +498,15 @@ def process_series(series: Series, state: dict, path: Path, webhook: str | None,
     LOG.info("%s: latest=%s, saved=%s, new=%d", series.slug, latest.number, previous, len(pending))
     for episode in pending:
         if dry_run:
-            LOG.info("Would notify: %s chapter %s, release=%s, link=%s",
-                     series.slug, episode.number, episode.release, episode.url)
+            LOG.info("Would notify: %s %s, release=%s, link=%s",
+                     series.slug, episode.label, episode.release, episode.url)
             continue
         if webhook is None:
             raise TrackerError("Webhook is not configured.")
         send_discord(webhook, make_payload(series, episode))
-        state["series"][series.slug] = {"last_chapter": str(episode.number), "episode_id": episode.episode_id}
+        state["series"][series.slug] = record(episode)
         save_state(path, state)
-        LOG.info("%s: notified chapter %s", series.slug, episode.number)
+        LOG.info("%s: notified %s", series.slug, episode.label)
         time.sleep(1)
 
 
