@@ -37,6 +37,10 @@
     "redpepper_soap"
   ],
   "series": {
+    "30h_sucqueen": {
+      "episode_id": "6",
+      "last_chapter": "6"
+    },
     "Became_an_apartment_manager": {
       "episode_id": "75",
       "last_chapter": "75"
